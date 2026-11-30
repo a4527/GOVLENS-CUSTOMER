@@ -6,13 +6,15 @@ The customer creates a separate, customer-owned Terraform repository. Do not run
 
 ## 0. Setup order and who does what
 
+Govlens is installed in the customer's own AWS account (PRD "Customer-Deployed"); it is not a service run from another company's account. "Platform operator" below is the team that installs and runs that Govlens platform, and "customer" is the team that owns a Terraform workload; both usually belong to the same organization. The platform and a workload may share one AWS account or use separate accounts; this runbook works for both and notes where they differ. No extra AWS or GitHub account is created for Govlens.
+
 The [deployment path diagram](https://github.com/a4527/GOVLENS-SERVICE/blob/main/docs/design/architecture/C4-DEPLOYMENT.md) numbers the setup in four steps. Steps 1 and 2 are the platform operator's; this runbook covers steps 3 and 4 and the handover between them.
 
 | Step | Owner | What it creates | Credential used |
 | --- | --- | --- | --- |
 | 1 bootstrap | Platform operator | Platform deploy roles, Lambda code bucket | Operator's local AWS credentials |
 | 2 foundation | Platform operator | The platform runtime, including the Worker role the customer trusts | GitHub OIDC → platform deploy role |
-| 3 onboarding | **Customer** | Terraform state backend, Plan/Apply roles, read role and External ID | Customer administrator's local AWS credentials |
+| 3 onboarding | **Customer** (External ID from the platform operator) | Terraform state backend, Plan/Apply roles, read role | Customer administrator's local AWS credentials |
 | 4 workload | **Customer** (Terraform) | The customer's actual resources | GitHub OIDC → Apply role, after platform and Environment approval |
 
 Onboarding (step 3) is the preparation that lets the customer's Terraform run and lets the platform read its result. It is not the workload itself: after step 3 the customer account has no workload resource yet.
@@ -44,8 +46,8 @@ No long-lived AWS access key is stored in GitHub. Every GitHub Actions job excha
 | Customer administrator GitHub login (`gh`) | Administrator's workstation | Long-lived | Reading the OIDC subject, creating Environments and variables | Never stored in the repository. |
 | GitHub OIDC token | Issued by GitHub per job | Minutes | Proving "this repository, this Environment" to AWS STS | `aud` must be `sts.amazonaws.com`; `sub` must equal `<subject prefix>:environment:<Environment>` in the role trust. |
 | Plan / Apply role credentials | The running job | 1 hour (STS) | `terraform plan` (read + state lock) / approved `terraform apply` | Obtained by `configure-aws-credentials` from the role ARN in the Environment variable. |
-| External ID | Secrets Manager (created by the onboarding stack) | Until rotated | Required by the read role trust; proves the caller is the platform Worker for this customer | The platform reads it by Secret ARN. The value is never copied into a repository, PR, ticket, or chat. |
-| GitHub App installation token | Secrets Manager | 1 hour (GitHub) | Platform reads the repository, opens remediation PRs, dispatches the plan/apply workflows | The platform reads it by Secret ARN. A PAT or the App private key is not accepted (see section 7). |
+| External ID | Platform account Secrets Manager (created by the platform operator, one per workload repository) | Until rotated | Required by the read role trust; proves the caller is the platform Worker for this workload | The platform operator gives the value to the customer administrator through the protected channel; the onboarding stack takes it as the NoEcho `ReadRoleExternalId` parameter. Never copied into a repository, PR, ticket, or chat. |
+| GitHub App credential (`app_id`, `installation_id`, `private_key`) | Platform account Secrets Manager | Until the key is rotated | The Worker mints a 1-hour installation token from it whenever it needs one, narrowed to this repository and one use (section 4.3) | Stored once as JSON by the platform operator; the platform reads it by Secret ARN. No token has to be renewed by hand. A PAT is not supported. |
 | Platform Worker role credentials | Platform Lambda | 1 hour (STS) | `AssumeRole` into the customer read role with the External ID | Granted only for the exact read role ARNs the operator configures. |
 
 ### GitHub OIDC subject
@@ -70,6 +72,7 @@ Run these with the customer administrator's credentials in the customer sandbox 
 | `PlatformWorkerRoleArn` | Platform operator (foundation output) | `arn:aws:iam::<platform account>:role/<project>-<environment>-workflow-runtime` |
 | `GitHubOidcProviderArn` | Customer account (section 3.2) | `arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com` |
 | `WorkloadRepositorySubjectPrefix` | `gh api` (section 2) | `repo:<owner>@<id>/<repository>@<id>` |
+| `ReadRoleExternalId` | Platform operator (External ID Secret value, protected channel) | 48 random letters and digits |
 | `PlanEnvironment`, `ApplyEnvironment` | Default | `workload-plan`, `workload-apply` |
 | Workload policy ARNs | Section 3.3 output | Plan: read policy; Apply: read + write policies |
 | Sandbox bucket name | Customer | Globally unique and opaque; no customer names, policy text, or production identifiers |
@@ -103,7 +106,7 @@ Outputs: `PlanPolicyArn`, `ApplyPolicyArn`.
 
 ### 3.4 Onboarding stack
 
-[`workload-onboarding.yaml`](https://github.com/a4527/GOVLENS-SERVICE/blob/main/infrastructure/cloudformation/workload-onboarding.yaml) creates the state backend, the Plan and Apply OIDC roles, and the read role with its External ID Secret.
+[`workload-onboarding.yaml`](https://github.com/a4527/GOVLENS-SERVICE/blob/main/infrastructure/cloudformation/workload-onboarding.yaml) creates the state backend, the Plan and Apply OIDC roles, and the read role. The read role trust uses the External ID the platform generated; the stack does not create a Secret of its own.
 
 ```bash
 aws cloudformation deploy --stack-name <project>-<environment>-workload-onboarding \
@@ -113,12 +116,13 @@ aws cloudformation deploy --stack-name <project>-<environment>-workload-onboardi
     GitHubOidcProviderArn=<provider ARN> \
     WorkloadRepositorySubjectPrefix=<subject prefix> \
     PlatformWorkerRoleArn=<Worker role ARN> \
+    ReadRoleExternalId=<External ID from the platform operator> \
     PlanWorkloadPolicyArns=<PlanPolicyArn> \
     ApplyWorkloadPolicyArns=<PlanPolicyArn>,<ApplyPolicyArn> \
   --tags Owner=<owner> Project=<project> Layer=workload-onboarding
 ```
 
-Review the change set before executing it (`--no-execute-changeset`, then `aws cloudformation describe-change-set`). Expected: seven new resources — state bucket and its policy, lock table, Plan role, Apply role, read role, External ID Secret — and `WorkloadRepositorySubjectPrefix` equal to the `gh api` value.
+Review the change set before executing it (`--no-execute-changeset`, then `aws cloudformation describe-change-set`). Expected: six new resources — state bucket and its policy, lock table, Plan role, Apply role, read role — and `WorkloadRepositorySubjectPrefix` equal to the `gh api` value.
 
 | Output | Used as |
 | --- | --- |
@@ -127,13 +131,12 @@ Review the change set before executing it (`--no-execute-changeset`, then `aws c
 | `TerraformPlanRoleArn` | `TF_PLAN_ROLE_ARN` |
 | `TerraformApplyRoleArn` | `TF_APPLY_ROLE_ARN` |
 | `CustomerReadRoleArn` | Handover (section 5.2) |
-| `ReadRoleExternalIdSecretArn` | Handover (section 5.2) |
 
 Check the read role after deployment: its trust allows only `PlatformWorkerRoleArn` with the `sts:ExternalId` condition, and its permissions are read-only with no wildcard action.
 
 ### 3.5 Platform sandbox shortcut
 
-In the platform's single-account sandbox, [`scripts/sandbox-bootstrap.sh`](https://github.com/a4527/GOVLENS-SERVICE/blob/main/scripts/sandbox-bootstrap.sh) `customer` runs sections 2 (subject lookup), 3.3, and 3.4 in order, previews each change set, and skips stacks that have not changed.
+In the platform's single-account sandbox, [`scripts/sandbox-bootstrap.sh`](https://github.com/a4527/GOVLENS-SERVICE/blob/main/scripts/sandbox-bootstrap.sh) `customer` runs sections 2 (subject lookup), 3.3, and 3.4 in order, previews each change set, and skips stacks that have not changed. Because platform and workload share the account, it also plays the platform operator's part: it creates the External ID Secret `<project>-<environment>/external-id/<repository>` once (reusing it on later runs) and passes its value to the stack.
 
 | Environment variable | Meaning |
 | --- | --- |
@@ -192,14 +195,26 @@ The templates are explained in [the Terraform workflow guide](../ci/terraform/RE
 
 ### 4.3 Platform GitHub App
 
-Install the platform GitHub App on this one repository only, then store an installation token in Secrets Manager and hand over its Secret ARN (section 5.2).
+The platform operator registers one GitHub App for the organization ([ADR-0028](https://github.com/a4527/GOVLENS-SERVICE/blob/main/docs/adr/ADR-0028-github-app-scope-and-external-id-ownership.md)). The customer installs it on this one repository only. The platform operator stores the App credential JSON in the platform account Secrets Manager:
 
-| Permission | Why | Status |
-| --- | --- | --- |
-| Contents: write | Create the remediation branch and commit | ADR-0019 §6 |
-| Pull requests: write | Open the remediation PR | ADR-0019 §6 |
-| Workflows | **Not granted.** An App that can edit workflows could bypass the approval boundary | ADR-0019 §6 |
-| Actions: read and write | Dispatch `terraform-plan`/`terraform-apply` and read run and artifact results | **Decision needed** (section 7) |
+```json
+{"app_id": "<App ID>", "installation_id": "<installation ID>", "private_key": "-----BEGIN RSA PRIVATE KEY-----\n…"}
+```
+
+| App permission | Why |
+| --- | --- |
+| Contents: write | Read the IaC; create the remediation branch and commit |
+| Pull requests: write | Open the remediation PR |
+| Actions: write | Dispatch `terraform-plan`/`terraform-apply` and read their runs and artifacts |
+| Workflows | **Not granted.** An App that can edit workflow files could bypass the approval boundary |
+
+The Worker never uses the App's full permission set. Each token it mints is limited to this repository and to one use:
+
+| Use | Token permissions |
+| --- | --- |
+| Assessment, IaC reads, commit checks | `contents: read` |
+| Remediation pull request | `contents: write`, `pull_requests: write` |
+| Running plan/apply and reading the results | `contents: read`, `actions: write` |
 
 ## 5. Verification and handover
 
@@ -216,16 +231,16 @@ Approve the `workload-plan` run. Expected: `Authenticated as assumedRoleId …:G
 
 ### 5.2 Values handed to the platform operator
 
-Send these through the approved protected channel. The operator places them in the platform's protected `ASSESSMENT_RUNTIME_JSON` and `DEPLOYMENT_RUNTIME_JSON` targets ([PLATFORM_DEPLOYMENT](https://github.com/a4527/GOVLENS-SERVICE/blob/main/docs/sandbox/PLATFORM_DEPLOYMENT.md)). Only references cross the boundary; the External ID and the GitHub token stay in Secrets Manager.
+The operator places the target in the platform's protected `ASSESSMENT_RUNTIME_JSON` and `DEPLOYMENT_RUNTIME_JSON` ([PLATFORM_DEPLOYMENT](https://github.com/a4527/GOVLENS-SERVICE/blob/main/docs/sandbox/PLATFORM_DEPLOYMENT.md)). The customer sends its values through the approved protected channel; the two Secrets already belong to the platform account, so only their ARNs go into the target.
 
-| Value | Target field |
-| --- | --- |
-| Repository `<owner>/<repository>` and default branch | `github_repository`, `branch` |
-| AWS account ID | `aws_account_id` |
-| `CustomerReadRoleArn` | `aws_read_role_arn` |
-| `ReadRoleExternalIdSecretArn` | `aws_external_id_secret_id` |
-| GitHub installation-token Secret ARN | `github_token_secret_id` |
-| Resources to evaluate | `s3_bucket_id`, or `resources` (type and ID per resource) |
+| Value | Comes from | Target field |
+| --- | --- | --- |
+| Repository `<owner>/<repository>` and default branch | Customer | `github_repository`, `branch` |
+| Workload AWS account ID | Customer | `aws_account_id` |
+| `CustomerReadRoleArn` | Customer (section 3.4 output) | `aws_read_role_arn` |
+| Resources to evaluate | Customer | `s3_bucket_id`, or `resources` (type and ID per resource) |
+| External ID Secret ARN | Platform operator | `aws_external_id_secret_id` |
+| GitHub App credential Secret ARN | Platform operator | `github_token_secret_id` |
 
 ## 6. First safe test
 
@@ -253,16 +268,9 @@ Do not introduce an intentional insecure setting until this secure baseline has 
 - [ ] Starter copied, backend configured, and `.terraform.lock.hcl` committed
 - [ ] Platform plan/apply workflows manually installed by the customer
 - [ ] Plan smoke test succeeded
-- [ ] GitHub App installed on this repository only; token Secret created
+- [ ] External ID received from the platform operator and used as `ReadRoleExternalId`
+- [ ] GitHub App installed on this repository only; App credential Secret stored by the platform operator
 - [ ] Section 5.2 values handed over through the protected channel
 - [ ] First secure S3 baseline PR merged
 
 If any item is absent, stop before creating a platform Deployment or granting any additional permission.
-
-## Open items
-
-These are unresolved and must be decided before a customer relies on this runbook beyond the sandbox:
-
-- **GitHub App Actions permission.** ADR-0019 §6 lists only `contents` and `pull_requests` write, but the Deployment Worker calls `actions/workflows/…/dispatches` and reads `actions/runs/…/artifacts` with the same token, which GitHub authorizes under the Actions permission.
-- **Installation token rotation.** The Worker accepts only a short-lived installation token (1 hour), not the App private key. Who refreshes the Secret, and how, is not defined.
-- **External ID across accounts.** The onboarding stack creates the External ID Secret in the customer account without a resource policy. In the single-account sandbox the platform reads it directly; with a separate customer account the platform cannot read it as is.
