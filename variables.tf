@@ -57,3 +57,9 @@ variable "project_tag" {
   type        = string
   default     = "govlens"
 }
+
+variable "enable_multiresource" {
+  description = "Also create the deliberately non-compliant EC2/RDS/ALB fixture (and its VPC). Off by default: it costs money per hour and its resource IDs change on every apply."
+  type        = bool
+  default     = false
+}
