@@ -2,17 +2,18 @@
 
 Copy these files into a new, customer-owned private repository. They are a non-deploying starter only: the customer must supply the state backend, a globally unique bucket name, reviewer-approved OIDC roles, and a generated `.terraform.lock.hcl` before any workflow is run. A public repository is allowed only for an explicitly approved disposable test with no customer data, credentials, policy material, state file, or production configuration.
 
-This disposable customer sandbox contains the original S3 assessment target plus deliberately non-compliant EC2, RDS, and ALB targets. The extra resources exist to exercise multi-resource IaC policy evaluation; they are not a production workload. The repository contains no account IDs, credentials, policy text, state, or customer data.
+This disposable customer sandbox contains the S3 assessment target plus deliberately non-compliant EC2, RDS, and ALB targets. By default only the S3 bucket (5 resources) is created; set `enable_multiresource = true` to also create the EC2/RDS/ALB fixture and its VPC. Those exist to exercise multi-resource policy evaluation, cost money per hour, and get new resource IDs on every apply; they are not a production workload. The repository contains no account IDs, credentials, policy text, state, or customer data.
 
 The multi-resource fixture is plan-first. A Terraform plan may be generated through the `workload-plan` environment, but creating the resources would incur AWS charges and therefore requires a separate protected `workload-apply` approval. Availability Zones are explicit inputs so the restricted plan role does not need account-wide discovery permissions. For the same reason the EC2 image is pinned to a resolved AMI ID in `image.auto.tfvars` (an AWS-owned Amazon Linux 2023 image) rather than discovered at plan time; refresh that value if the Region or baseline changes.
 
 Expected policy violations:
 
+- S3: public access block disabled (all four flags `false`, automatically remediable) and server access logging absent (human review). After a remediation PR is merged and verified, restore the `false` flags so the next demo starts from the same baseline.
 - EC2: public IP requested in a private subnet, unrestricted SSH/HTTP ingress, and unencrypted root EBS.
 - RDS: public accessibility, unrestricted MySQL ingress, storage encryption disabled, IAM DB authentication disabled, and log exports disabled.
 - ALB: public plaintext HTTP listener and access logging disabled.
 
-`terraform output assessment_resources` returns the four resource coordinates needed by the platform's protected assessment runtime configuration after an approved apply.
+`terraform output assessment_resources` returns the resource coordinates (S3 only, or all four with `enable_multiresource`) needed by the platform's protected assessment runtime configuration after an approved apply.
 
 ## Install
 
