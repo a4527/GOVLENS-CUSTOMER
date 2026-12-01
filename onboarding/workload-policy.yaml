@@ -3,8 +3,12 @@ Description: >-
   Customer-owned workload permissions for this demo repository (S3/VPC/EC2/RDS/ALB). The
   platform's workload-onboarding stack attaches PlanPolicyArn to the Terraform Plan role and
   both policies to the Apply role. Writes are limited to the services this repository manages,
-  the approved Region, and the one sandbox bucket; nothing here can change IAM or the
-  Terraform state backend.
+  the approved Region, and the one sandbox bucket. The Apply role can also publish
+  completion events to the platform's default EventBridge bus in this account.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
 
 Parameters:
   ProjectName:
@@ -49,11 +53,26 @@ Resources:
 
   WorkloadApplyPolicy:
     Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows the protected workload-apply job to apply Terraform and notify Govlens.
+        must: Scope apply completion writes to one event bus, source, and detail type.
     Properties:
       ManagedPolicyName: !Sub "${ProjectName}-${PlatformEnvironment}-workload-apply"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
+          - Sid: PublishApplyCompletion
+            Effect: Allow
+            Action: events:PutEvents
+            Resource: !Sub "arn:${AWS::Partition}:events:${ApprovedRegion}:${AWS::AccountId}:event-bus/default"
+            Condition:
+              ForAllValues:StringEquals:
+                events:source: !Sub "${ProjectName}.${PlatformEnvironment}.deployment"
+                events:detail-type: terraform-apply-completed
+              "Null":
+                events:source: "false"
+                events:detail-type: "false"
           - Sid: ManageNetworkAndInstances
             Effect: Allow
             Action:

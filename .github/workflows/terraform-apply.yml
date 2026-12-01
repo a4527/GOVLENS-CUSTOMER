@@ -67,7 +67,16 @@ jobs:
     runs-on: ubuntu-latest
     # §6: protected Environment + required reviewers를 2차 게이트로 둔다.
     environment: workload-apply
+    env:
+      APPLY_COMPLETION_EVENT_BUS_ARN: ${{ vars.APPLY_COMPLETION_EVENT_BUS_ARN }}
+      APPLY_COMPLETION_SOURCE: ${{ vars.APPLY_COMPLETION_SOURCE }}
     steps:
+      - name: Validate apply completion destination
+        if: startsWith(inputs.deployment_id, 'dep-')
+        run: |
+          [[ "$APPLY_COMPLETION_EVENT_BUS_ARN" =~ ^arn:[a-z0-9-]+:events:[a-z0-9-]+:[0-9]{12}:event-bus/default$ ]]
+          [[ "$APPLY_COMPLETION_SOURCE" =~ ^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*\.deployment$ ]]
+
       - name: Checkout approved commit
         uses: actions/checkout@v4
         with:
@@ -138,10 +147,25 @@ jobs:
         run: terraform apply -input=false tfplan.binary
 
       - name: Publish apply-completed signal (deployment/commit/plan_hash/run_id/conclusion only, §7)
-        if: always()
+        if: ${{ always() && startsWith(inputs.deployment_id, 'dep-') }}
+        env:
+          DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          PLAN_HASH: ${{ inputs.plan_hash }}
+          RUN_CONCLUSION: ${{ job.status }}
         run: |
-          echo "deployment_id=${{ inputs.deployment_id }}"
-          echo "commit_sha=${{ inputs.commit_sha }}"
-          echo "plan_hash=${{ inputs.plan_hash }}"
-          echo "run_id=${{ github.run_id }}"
-          echo "conclusion=${{ job.status }}"
+          IFS=: read -r _ _ _ event_region _ _ <<< "$APPLY_COMPLETION_EVENT_BUS_ARN"
+          entries=$(jq -cn --arg bus "$APPLY_COMPLETION_EVENT_BUS_ARN" \
+            --arg source "$APPLY_COMPLETION_SOURCE" --arg deployment "$DEPLOYMENT_ID" \
+            --arg commit "$COMMIT_SHA" --arg hash "$PLAN_HASH" --arg run "$GITHUB_RUN_ID" \
+            --arg conclusion "$RUN_CONCLUSION" \
+            '[{EventBusName:$bus, Source:$source, DetailType:"terraform-apply-completed", Detail:({deployment_id:$deployment, commit_sha:$commit, plan_hash:$hash, run_id:$run, conclusion:$conclusion}|tojson)}]')
+          for delay in 0 1 2; do
+            sleep "$delay"
+            if response=$(aws events put-events --region "$event_region" --entries "$entries" --output json) &&
+              jq -er 'select(.FailedEntryCount == 0) | .Entries[0].EventId | select(type == "string" and length > 0)' <<< "$response"; then
+              exit 0
+            fi
+          done
+          echo 'EventBridge did not accept the apply completion event.' >&2
+          exit 1
