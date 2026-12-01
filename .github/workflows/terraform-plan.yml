@@ -22,6 +22,13 @@ on:
         description: 계획 대상 default-branch merge commit
         required: true
         type: string
+      mode:
+        description: Sandbox 계획 모드
+        type: choice
+        options:
+          - normal
+          - destroy
+        default: normal
 
 # OIDC로 AWS Role을 assume하기 위한 최소 권한. workflows/contents write 없음(§6).
 permissions:
@@ -101,7 +108,22 @@ jobs:
 
       - name: Terraform plan (saved binary plan only)
         # apply는 이 saved plan만 적용한다(§1). 재계산 금지.
-        run: terraform plan -input=false -out=tfplan.binary
+        env:
+          PLAN_MODE: ${{ inputs.mode }}
+          DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+        run: |
+          plan_args=(-input=false -out=tfplan.binary)
+          if [[ "$PLAN_MODE" == destroy ]]; then
+            if [[ "$DEPLOYMENT_ID" != teardown-?* ]]; then
+              echo "Destroy plans require a teardown-* deployment ID."
+              exit 1
+            fi
+            plan_args+=(-destroy)
+          elif [[ "$DEPLOYMENT_ID" == teardown-* ]]; then
+            echo "Teardown plans require destroy mode."
+            exit 1
+          fi
+          terraform plan "${plan_args[@]}"
 
       - name: Emit canonical JSON projection and plan_hash (§1)
         id: hash
