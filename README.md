@@ -8,7 +8,7 @@ The multi-resource fixture is plan-first. A Terraform plan may be generated thro
 
 Expected policy violations:
 
-- S3: public access block disabled (all four flags `false`, automatically remediable) and server access logging absent (human review). After a remediation PR is merged and verified, restore the `false` flags so the next demo starts from the same baseline.
+- S3: public access block disabled (all four flags `false`, automatically remediable) and server access logging absent (human review). See the [sandbox teardown and baseline restore runbook](https://github.com/a4527/GOVLENS-SERVICE/blob/main/docs/RUNBOOK.md#94-sandbox-workload-teardown과-기준선-복원) to reset the demo after verification.
 - EC2: public IP requested in a private subnet, unrestricted SSH/HTTP ingress, and unencrypted root EBS.
 - RDS: public accessibility, unrestricted MySQL ingress, storage encryption disabled, IAM DB authentication disabled, and log exports disabled.
 - ALB: public plaintext HTTP listener and access logging disabled.
