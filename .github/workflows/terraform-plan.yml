@@ -135,6 +135,14 @@ jobs:
           python3 ci/terraform/canonical_plan_hash.py plan.full.json > plan.canonical.json
           echo "plan_hash=$(sha256sum plan.canonical.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
+      - name: Write plan summary for the apply approver
+        # apply 승인 전에 run 페이지만 열어도 무엇이 바뀌는지 보이게 한다. 값은 쓰지 않는다.
+        run: |
+          python3 ci/terraform/plan_summary.py plan.full.json \
+            "${{ steps.hash.outputs.plan_hash }}" \
+            "${{ steps.state.outputs.lineage }}" "${{ steps.state.outputs.serial }}" \
+            >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload plan artifacts (saved binary + full json + canonical + state)
         uses: actions/upload-artifact@v4
         with:
