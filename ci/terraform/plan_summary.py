@@ -2,7 +2,8 @@
 """`terraform show -json` 출력에서 사람이 apply 승인 전에 볼 요약(Markdown)을 만든다.
 
 GitHub run의 Summary 화면(`$GITHUB_STEP_SUMMARY`)에 쓰인다. 저장소가 공개일 수 있으므로
-리소스 주소·동작·바뀌는 **속성 이름**만 적고 값(버킷 이름, 정책 본문 등)은 적지 않는다.
+값은 참/거짓·숫자만 적는다(`block_public_acls: false → true`). 글자 값(버킷 이름, 정책 본문,
+ARN)은 `값 생략`으로 둔다. 전체 값은 run artifact에서 본다.
 
 사용법:
     python3 ci/terraform/plan_summary.py plan.full.json <plan_hash> <lineage> <serial>
@@ -24,11 +25,40 @@ _LABELS = {
 }
 
 
-def changed_attributes(before: object, after: object) -> list[str]:
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return []
-    keys = sorted(set(before) | set(after))
-    return [key for key in keys if before.get(key) != after.get(key)]
+def _shown(value: object) -> str:
+    """참/거짓·숫자만 그대로, 나머지는 생략한다(공개 저장소)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if value is None:
+        return "없음"
+    return "값 생략"
+
+
+def attribute_lines(before: object, after: object, unknown: object) -> list[str]:
+    """바뀌는(또는 새로 생기는) top-level 속성과 값. 계산 후 정해지는 값은 `(apply 후 결정)`."""
+    before = before if isinstance(before, dict) else {}
+    after = after if isinstance(after, dict) else {}
+    unknown = unknown if isinstance(unknown, dict) else {}
+    lines = []
+    for key in sorted(set(before) | set(after)):
+        old, new = before.get(key), after.get(key)
+        if key in before and old == new:
+            continue
+        if unknown.get(key) is True:
+            shown_new = "(apply 후 결정)"
+        else:
+            shown_new = _shown(new)
+        if not before:
+            if new is None and unknown.get(key) is not True:
+                continue
+            if shown_new == "값 생략":
+                continue
+            lines.append(f"`{key}`: {shown_new}")
+        else:
+            lines.append(f"`{key}`: {_shown(old)} → {shown_new}")
+    return lines
 
 
 def render(plan: dict, plan_hash: str, lineage: str, serial: str) -> str:
@@ -42,9 +72,11 @@ def render(plan: dict, plan_hash: str, lineage: str, serial: str) -> str:
         if label in counts:
             counts[label] += 1
         detail = ""
-        if label == "변경":
-            names = changed_attributes(change["change"].get("before"), change["change"].get("after"))
-            detail = ", ".join(f"`{name}`" for name in names)
+        if label in ("추가", "변경", "교체"):
+            body = change.get("change") or {}
+            detail = "<br>".join(
+                attribute_lines(body.get("before"), body.get("after"), body.get("after_unknown"))
+            )
         rows.append(f"| {label} | `{change.get('address', '?')}` | {detail} |")
     lines = [
         "## Terraform plan",
@@ -53,7 +85,7 @@ def render(plan: dict, plan_hash: str, lineage: str, serial: str) -> str:
         "",
     ]
     if rows:
-        lines += ["| 동작 | 리소스 | 바뀌는 속성 |", "| --- | --- | --- |", *rows]
+        lines += ["| 동작 | 리소스 | 설정(참/거짓·숫자만, 글자 값 생략) |", "| --- | --- | --- |", *rows]
     else:
         lines.append("바뀌는 리소스가 없습니다.")
     if counts["삭제"] or counts["교체"]:
@@ -62,7 +94,7 @@ def render(plan: dict, plan_hash: str, lineage: str, serial: str) -> str:
         "",
         f"- plan_hash: `{plan_hash}` (apply는 이 값과 저장된 plan이 같을 때만 실행)",
         f"- state lineage/serial: `{lineage}` / `{serial}` (apply 직전 다시 대조)",
-        "- 값은 공개 저장소라 생략했다. 전체 plan은 이 run의 artifact `plan.full.json`.",
+        "- 글자 값(이름·정책·ARN)은 공개 저장소라 생략했다. 전체 값은 이 run의 artifact `plan.full.json`.",
     ]
     return "\n".join(lines) + "\n"
 
