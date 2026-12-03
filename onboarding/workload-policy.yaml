@@ -148,9 +148,13 @@ Resources:
               - kms:Decrypt
               - kms:GenerateDataKey
             Resource: "*"
+            # RDS checks the default Secrets Manager key itself (kms:DescribeKey via
+            # rds.<region>) before creating the secret; Secrets Manager then encrypts with it.
             Condition:
               StringEquals:
-                kms:ViaService: !Sub "secretsmanager.${ApprovedRegion}.amazonaws.com"
+                kms:ViaService:
+                  - !Sub "secretsmanager.${ApprovedRegion}.amazonaws.com"
+                  - !Sub "rds.${ApprovedRegion}.amazonaws.com"
           - Sid: ManageLoadBalancer
             Effect: Allow
             Action:
